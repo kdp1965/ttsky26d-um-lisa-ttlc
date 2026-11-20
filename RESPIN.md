@@ -2989,8 +2989,9 @@ at 23 (now 31).
   byte clock gate, 0.75 ns slower at the slow corner from the anchored
   placement.  Gate level on its final netlist (icarus, the behavioural RAM32
   in place of the macro netlist, the 10 MHz GL clock): default 4/4 (debugger,
-  bringup, uart_burst, hello), PLC ALL PASSED, MISC40 ALL PASSED.  Promotion
-  is Ken's call.
+  bringup, uart_burst, hello), PLC ALL PASSED, MISC40 ALL PASSED.  PROMOTED as rc34
+  (Ken, 2026-11-20 afternoon): commit a17cb44 pushed as main with the tag;
+  the gds (precheck), test and docs workflows all passed.
 * Found on the way: Yosys names a flattened net after any alias (the
   debugger's data bus is `core_inst_o[*]` in the netlist), the breakpoint
   registers are latches, and OpenSTA's `read_sdc` fails on an exception
