@@ -151,22 +151,290 @@ commands.  The individual register details will be described in the sections to 
  | 0x17 | QSPI Mode (QUAD, flash, 16b, DDR) | 0x49 | MC14500B Breakpoint 2        |     
  | 0x18 | QSPI Dummy read cycles       | 0x4a | MC14500B Breakpoint 3        |     
 
-Notes on the LISA core registers:
+### Debug Register Bit Definitions
 
-  - 0x00: bit 0 halts the core (write 1) or lets it run (write 0); bits 2:1 resume or single step a
-    halted core.  The upper bits read back the core's register widths.
-  - 0x01: reads {0, amode[2:0], cond[1:0], C, Z, A[7:0]}.  A write with bit 15 clear loads A from
-    bits 7:0; a write with bit 15 set loads amode, cond, C and Z from bits 14:8.
-  - 0x03 / 0x39, 0x04 / 0x3a, 0x05 / 0x38, 0x07 / 0x3c: the 23-bit SP, RA, IX and data address are
-    read and written as a low word and a high register holding bits 22:16 (with the condition bit
-    above them for RA and IX).  A debug data access (0x06) with bit 15 of 0x07 set reads or writes
-    the peripheral space instead of data memory.
-  - 0x1b: the uo_out function select, two bits per pin ([1:0] uo[0] ... [15:14] uo[7]): 0 the default
-    function, 1 Port B, 2 the UART2 / Timer 3 / SPI master set, 3 the TTLC / WS2812B set (see
-    "Legend for Pinout").
-  - 0x1d: [6] invalidate the TTLC's fetch window, [5] invalidate the instruction window, [4] invalidate
-    the data cache, [3] flush the data cache (write dirty lines back), [2] disable the data cache (the
-    128-byte RAM is then the data space), [1:0] reserved (read 3).
+All registers are 16 bits wide and are read and written whole with the `r` and `w` commands; bits not
+listed read 0 and ignore writes.  Reset values are those after a chip reset.  The `t` command resets the
+LISA core (its PC, SP, RA, IX, A and flags) and leaves this register set as it is, so the QSPI, mux and
+cache settings survive a core reset, as they do a watchdog reset.  The registers fall in three groups:
+
+  - 0x00 - 0x0F and 0x38 - 0x3C: the LISA core's debugger.  The core's own registers (A, the flags, PC,
+    SP, RA, IX) and the data memory can only be written while the core is halted.
+  - 0x10 - 0x22: the QSPI arbiter and controller, the pin muxes and the caches.
+  - 0x40 - 0x4A: the TTLC's (MC14500B) debugger.
+
+A bit marked "self-clearing" is set by a write and cleared by the hardware when the action completes;
+read the register back to see it finish.
+
+**0x00 CTRL - LISA core run control**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:11   | DBITS      | R     | Width of the data address registers: 23                                |
+ | 10:7    | PCBITS     | R     | Width of the program counter: 15                                       |
+ | 6:3     | -          | R     | 0                                                                      |
+ | 2       | STEP       | W     | Run one instruction, then halt again (write 0x0005).  Passes a breakpoint set on the current PC |
+ | 1       | RESUME     | W     | Run from the current PC, passing a breakpoint set on it (write 0x0002) |
+ | 0       | HALT       | R/W   | 1: the core is halted (reset).  Write 1 to halt the core, 0 to let it run; a breakpoint or a brk instruction sets it |
+
+A halted core reads 0xBF81 here.
+
+**0x01 ACC - accumulator and flags**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15      | LOADF      | W     | 0: the write loads A from bits 7:0 (Z follows the new A).  1: the write loads AMODE, COND and C from bits 14:9 and leaves A |
+ | 14:12   | AMODE      | R/W   | The ALU mode register (see "The Control Registers")                    |
+ | 11:10   | COND       | R/W   | The predication state left by if / iftt / ifte (see "Conditional Flow Processing") |
+ | 9       | C          | R/W   | The carry flag                                                         |
+ | 8       | Z          | R     | The zero flag.  Not writable: it is recomputed when A is written here  |
+ | 7:0     | A          | R/W   | The accumulator                                                        |
+
+**0x02 PC - program counter**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15      | -          | R     | 0                                                                      |
+ | 14:0    | PC         | R/W   | The 15-bit program counter, a word address.  The 7-bit code bank is the CODE_BANK peripheral register (0x15), reached through DATA with PERIPH set |
+
+**0x03 SP, 0x39 SPH - stack pointer**
+
+ | Bits       | Name       | R/W   | Function                                                            |
+ | :------------ | :----------------- | :-------- | :----------------------------------------- |
+ | 0x03 15:0  | SP[15:0]   | R/W   | The low 16 bits of the 23-bit stack pointer                         |
+ | 0x39 15:7  | -          | R     | 0                                                                   |
+ | 0x39 6:0   | SP[22:16]  | R/W   | The high 7 bits                                                     |
+
+**0x04 RA, 0x3A RAH - return address**
+
+ | Bits       | Name       | R/W   | Function                                                            |
+ | :------------ | :----------------- | :-------- | :----------------------------------------- |
+ | 0x04 15:0  | RA[15:0]   | R/W   | The low 16 bits of the 23-bit return address                        |
+ | 0x3A 15:8  | -          | R     | 0                                                                   |
+ | 0x3A 7     | RA_COND    | R/W   | The condition bit kept with RA (sra / lra carry it as the top bit of RA's high byte) |
+ | 0x3A 6:0   | RA[22:16]  | R/W   | The high 7 bits                                                     |
+
+**0x05 IX, 0x38 IXH - index register**
+
+ | Bits       | Name       | R/W   | Function                                                            |
+ | :------------ | :----------------- | :-------- | :----------------------------------------- |
+ | 0x05 15:0  | IX[15:0]   | R/W   | The low 16 bits of the 23-bit index register                        |
+ | 0x38 15:8  | -          | R     | 0                                                                   |
+ | 0x38 7     | IX_COND    | R/W   | The condition bit kept with IX (push ix / pop ix and stxx / ldxx carry it as the top bit of IX's high byte) |
+ | 0x38 6:0   | IX[22:16]  | R/W   | The high 7 bits                                                     |
+
+**0x06 DATA - data memory and peripheral access**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:8    | -          | R     | 0                                                                      |
+ | 7:0     | DATA       | R/W   | Read: the byte at the data address (DADDR).  Write: store the byte there.  The address advances by one after every access, so repeated reads or writes walk through memory.  With PERIPH set the access goes to the peripheral registers instead.  Only while the core is halted; the command completes when the cache has served the access |
+
+**0x07 DADDR, 0x3C DADDRH - data address**
+
+ | Bits       | Name         | R/W   | Function                                                          |
+ | :------------ | :----------------- | :-------- | :----------------------------------------- |
+ | 0x07 15    | PERIPH       | R/W   | 1: DATA accesses the peripheral registers (address 7:0) instead of data memory |
+ | 0x07 14:0  | ADDR[14:0]   | R/W   | The low 15 bits of the 23-bit data address                        |
+ | 0x3C 15:8  | -            | R     | 0                                                                 |
+ | 0x3C 7:0   | ADDR[22:15]  | R/W   | The high 8 bits                                                   |
+
+**0x08 - 0x0D BP0 - BP5 - breakpoints**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15      | EN         | R/W   | 1: the breakpoint is armed                                             |
+ | 14:0    | ADDR       | R/W   | The PC to stop at.  The core halts before executing the instruction there, in whichever code bank is current; RESUME or STEP pass it |
+
+**0x0F INST - current instruction**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:0    | INST       | R     | The 16-bit instruction word at the PC.  While the core is halted every access (a read or a write) then advances the PC by one, so repeated reads list the program from the PC; restore the PC afterwards.  A write changes nothing else: the code is in the flash |
+
+**0x10 QADDR, 0x11 QADDRH - debug QSPI address**
+
+ | Bits       | Name          | R/W   | Function                                                         |
+ | :------------ | :----------------- | :-------- | :----------------------------------------- |
+ | 0x10 15:0  | QADDR[15:0]   | R/W   | The low 16 bits of the 24-bit byte address of the next 0x20 - 0x22 access, on the debug chip select |
+ | 0x11 15:8  | -             | R     | 0                                                                |
+ | 0x11 7:0   | QADDR[23:16]  | R/W   | The high 8 bits.  The address advances by 2 after each QDATA access (one 16-bit word) |
+
+**0x12 LISA1_BASE, 0x13 LISA2_BASE, 0x1F TTLC_BASE - QSPI base addresses** (reset 0)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:0    | BASE       | R/W   | ORed onto bits 23:8 of the 24-bit byte address of every access by the instruction fetch (0x12), the data cache and the WS2812B DMA (0x13) or the TTLC's instruction fetch (0x1F), to place each space within the part (see "LISA Processor Interface Details") |
+
+**0x14 LISA1_CE, 0x15 LISA2_TTLC_CE, 0x16 DBG_CE - chip-enable selects**
+
+ | Bits       | Name       | R/W   | Function                                                            |
+ | :------------ | :----------------- | :-------- | :----------------------------------------- |
+ | 0x14 1     | LISA1_CE1  | R/W   | Instruction fetches assert CE1                                      |
+ | 0x14 0     | LISA1_CE0  | R/W   | Instruction fetches assert CE0 (reset 1)                            |
+ | 0x15 3     | TTLC_CE1   | R/W   | The TTLC's instruction fetches assert CE1                           |
+ | 0x15 2     | TTLC_CE0   | R/W   | The TTLC's instruction fetches assert CE0 (reset 1)                 |
+ | 0x15 1     | LISA2_CE1  | R/W   | Data cache fills and write-backs and the WS2812B DMA assert CE1     |
+ | 0x15 0     | LISA2_CE0  | R/W   | The same for CE0 (reset 1)                                          |
+ | 0x16 1     | DBG_CE1    | R/W   | The debugger's QDATA / QCMD / QSTAT accesses assert CE1             |
+ | 0x16 0     | DBG_CE0    | R/W   | The same for CE0 (reset 1)                                          |
+
+The bits are active high; set one of the two for each requester.
+
+**0x17 QMODE - QSPI mode per chip enable** (reset 0x7205)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:12   | DDR_DUMMY  | R/W   | Dummy clocks after the mode byte of a DDR (EDh) read (reset 7, the W25Q128JV-DTR) |
+ | 11:9    | DDR_CAP    | R/W   | Read capture point of the DDR pipeline, in half clocks after the SCLK edge, less one (reset 1).  Found per board: see "DDR instruction reads" |
+ | 8       | SEAMLESS   | R/W   | SDR instruction bursts run through the DDR pipeline without the 2-clock pause per word |
+ | 7       | DDR1       | R/W   | CE1: instruction reads use the DDR (EDh) command (a quad flash only)   |
+ | 6       | DDR0       | R/W   | CE0: the same                                                          |
+ | 5       | A16_1      | R/W   | CE1 takes 16-bit addresses instead of 24-bit                           |
+ | 4       | A16_0      | R/W   | CE0: the same                                                          |
+ | 3       | FLASH1     | R/W   | CE1 is a flash: reads are fast reads with the dummy clocks of QDUMMY, writes are page programs preceded by a write-enable |
+ | 2       | FLASH0     | R/W   | CE0: the same (reset 1)                                                |
+ | 1       | QUAD1      | R/W   | CE1 transfers 4 bits a clock on sio0 - sio3                            |
+ | 0       | QUAD0      | R/W   | CE0: the same (reset 1)                                                |
+
+**0x18 QDUMMY - dummy read clocks** (reset 0x000A)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:8    | -          | R     | 0                                                                      |
+ | 7:4     | DUMMY1     | R/W   | CE1: SCLK clocks between the end of the address and the first data nibble of a quad read |
+ | 3:0     | DUMMY0     | R/W   | CE0: the same (reset 10, right for the W25Q128JV on the Tiny Tapeout QSPI Pmod) |
+
+**0x19 QWRCMD - quad write command** (reset 0x0038)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:8    | -          | R     | 0                                                                      |
+ | 7:0     | WRCMD      | R/W   | The command byte of a quad write or page program (reset 38h, the W25Q flashes' Quad Input Page Program).  A read of QCMD sends it too |
+
+**0x1A GUARD - the '+++' guard time** (reset 0x0001)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:4    | -          | R     | 0                                                                      |
+ | 3:0     | GUARD      | R/W   | The silence required before and after '+++' to take the UART back from LISA: GUARD x 2^20 + 0xFFFFF clocks (reset 1: 42 ms at 50 MHz) |
+
+**0x1B OMUX - uo_out function select** (reset 0)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:14   | UO7        | R/W   | The function of uo[7]                                                  |
+ | 13:12   | UO6        | R/W   | uo[6]                                                                  |
+ | 11:10   | UO5        | R/W   | uo[5]                                                                  |
+ | 9:8     | UO4        | R/W   | uo[4]                                                                  |
+ | 7:6     | UO3        | R/W   | uo[3]                                                                  |
+ | 5:4     | UO2        | R/W   | uo[2]                                                                  |
+ | 3:2     | UO1        | R/W   | uo[1]                                                                  |
+ | 1:0     | UO0        | R/W   | uo[0]                                                                  |
+
+Each field is 0 the pin's default function, 1 Port B, 2 the UART2 / Timer 3 / SPI master set, 3 the
+TTLC / WS2812B set (see "Legend for Pinout").  The debug UART keeps its tx pin in every mode.
+
+**0x1C IOMUX - uio mux, TTLC shift clock and Pmod mode** (reset 0)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:11   | -          | R     | 0                                                                      |
+ | 10      | PSRAM_MOD  | R/W   | With uio[7:4] in mode 2: uio[4] sio2, uio[5] sio3, uio[6] CE1, uio[7] driven high - the Tiny Tapeout QSPI Pmod (0x04AA) |
+ | 9:8     | SHDIV      | R/W   | The TTLC's 74HC595 / 74HC165 shift clock: 0 clk/2, 1 clk/4, 2 clk/8, 3 clk/16 |
+ | 7:6     | UIO7       | R/W   | uio[7]: 0 SDA, 1 Port C bit 3, 2 sio3, 3 sio3 plus the latched-CE protocol on uio[0] - uio[2] |
+ | 5:4     | UIO6       | R/W   | uio[6]: 0 SCL, 1 Port C bit 2, 2 sio2, 3 sio2                          |
+ | 3:2     | UIO5       | R/W   | uio[5]: 0 input, 1 Port C bit 1, 2 SDA, 3 driven low                   |
+ | 1:0     | UIO4       | R/W   | uio[4]: 0 input, 1 Port C bit 0, 2 SCL, 3 CE1                          |
+
+Typical values: 0x00A3 quad SPI with CE1 on uio[4], 0x04AA the Tiny Tapeout QSPI Pmod, 0x00FA the
+latched-CE Pmod with I2C or the debug UART on uio[4] / uio[5].  The debug UART, once the autobaud picked
+uio[6] or uio[4] as its RX, keeps that pin as an input and uio[5] as its TX in every mode.
+
+**0x1D CACHE - cache control** (reset 0x0003)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:7    | -          | R     | 0                                                                      |
+ | 6       | TTLC_INV   | R/W   | Drop the TTLC's two buffered instruction groups (after its program changed); self-clearing |
+ | 5       | INST_INV   | R/W   | Drop the instruction stream's window (after the code changed); self-clearing |
+ | 4       | DATA_INV   | R/W   | Mark every data cache line invalid, without writing it back; self-clearing |
+ | 3       | FLUSH      | R/W   | Write the data cache's dirty lines back to the QSPI RAM; self-clearing  |
+ | 2       | CACHE_DIS  | R/W   | 1: the data cache is off and the 128-byte RAM is the whole data space   |
+ | 1:0     | MAP        | R/W   | Reserved (reset 3; no function on this chip)                            |
+
+**0x1E QTIME - QSPI clock and chip-enable timing** (reset 0)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15      | -          | R     | 0                                                                      |
+ | 14      | RDLATE1    | R/W   | CE1: read data is captured on the falling SCLK edge after the rising one (for clk/2, when the round trip through the pads and the part is too slow) |
+ | 13      | RDLATE0    | R/W   | CE0: the same                                                          |
+ | 12      | MODE1      | R/W   | CE1: data shifts on the falling SCLK edge (input sampled and output updated there) instead of the rising edge |
+ | 11      | MODE0      | R/W   | CE0: the same                                                          |
+ | 10:4    | CE_DELAY   | R/W   | Clocks with the chip enables inactive between two transfers, whichever CE they use (for the RP2040's SPI emulation) |
+ | 3:0     | CLK_DIV    | R/W   | SCLK is high and low for CLK_DIV + 1 clocks each: 0 clk/2, 1 clk/4, 15 clk/32 |
+
+0x6010 is clk/2 with RDLATE on both chip enables and one clock between transfers, the Tiny Tapeout
+QSPI Pmod's setting.
+
+**0x20 QDATA - QSPI data**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:0    | DATA       | R/W   | Read: the 16-bit word at QADDR on the debug chip select.  Write: store a word there (a RAM, or a page program of a flash: see "LISA Processor Interface Details").  QADDR advances by 2 after each access; the command completes when the transfer is done |
+
+**0x21 QCMD - custom QSPI command**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:9    | -          | -     | 0                                                                      |
+ | 8       | ADDR_EN    | W     | Send QADDR (24 bits, or 16 with A16) after the command byte            |
+ | 7:0     | CMD        | W     | The command byte, sent on the debug chip select: write-enable (06h), sector erase (20h with ADDR_EN), chip erase (C7h) and so on.  A read of this register sends WRCMD (0x19) instead and returns the 16 bits clocked in after it |
+
+**0x22 QSTAT - flash status**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:8    | -          | R     | 0                                                                      |
+ | 7:0     | STAT       | R     | A read sends Read Status Register-1 (05h) on the debug chip select and returns the flash's status byte (bit 0 BUSY while an erase or program runs, bit 1 WEL) |
+
+**0x30 - 0x34 F0 - F3, FACC - BF16 registers**
+
+ | Bits      | Name              | R/W      | Function                                          |
+ | :-------- | :---------------- | :------- | :------------------------------------------------ |
+ | 15:0      | F0 - F3, FACC     | R        | The BF16 unit's four registers (0x30 - 0x33) and its accumulator (0x34) as bfloat16 words (see "Floating Point (BF16) Operations").  Read-only here: the program fills them through A with taf / tfa and fswap |
+
+**0x40 TCTRL - TTLC (MC14500B) run control** (reset 0)
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:7    | -          | R     | 0                                                                      |
+ | 6       | DOUT       | R     | The ICU's DATA output: the bit it is writing                            |
+ | 5       | DIN        | R     | The ICU's DATA input: the I/O bit its current instruction addresses     |
+ | 4       | RR         | R     | The ICU's result register                                               |
+ | 3       | SHCLK      | R/W   | Drives the ttlc_shclk pin (uo[6] in mux mode 3) high, to clock the 74HC595 / 74HC165 chains by hand |
+ | 2       | RESET      | R/W   | Drives the ttlc_reset pin (uo[3] in mux mode 3), the reset output to the shift registers |
+ | 1       | STEP       | R/W   | Execute one instruction, then halt (passes a breakpoint set on the current PC); reads 1 until the instruction retires |
+ | 0       | RUN        | R/W   | 1: the ICU runs.  Write 1 to start it (passing a breakpoint set on the current PC), 0 to halt it; a breakpoint clears it.  0 at reset: the TTLC is halted until it is started here |
+
+**0x41 TPC - TTLC program counter**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15:14   | -          | R     | 0                                                                      |
+ | 13:2    | GROUP      | R     | The group (three words, four slots) the ICU is executing in            |
+ | 1:0     | SLOT       | R     | The slot within the group                                              |
+
+The PC is read-only; NOPF (FLAG_F) returns it to 0.
+
+**0x48 - 0x4A TBP0 - TBP2 - TTLC breakpoints**
+
+ | Bits    | Name       | R/W   | Function                                                               |
+ | :-------- | :----------------- | :-------- | :--------------------------------------------- |
+ | 15      | -          | R     | 0                                                                      |
+ | 14      | EN         | R/W   | 1: the breakpoint is armed                                             |
+ | 13:0    | ADDR       | R/W   | The TTLC PC ({group, slot}) to stop at: the ICU halts before executing the slot there; RUN or STEP pass it |
 
 ### LISA Processor Interface Details                                         
 
